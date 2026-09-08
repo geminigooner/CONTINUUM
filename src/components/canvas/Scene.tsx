@@ -9,12 +9,14 @@ const COLORS = {
 };
 
 interface Particle {
+  id: number;
   x: number;
   y: number;
   baseX: number;
   baseY: number;
   cluster: number;
   glow: number;
+  vecCoord: string;
 }
 
 export default function NativeCanvasScene() {
@@ -61,8 +63,20 @@ export default function NativeCanvasScene() {
       const x = cluster.x + Math.cos(angle) * radius;
       const y = cluster.y + Math.sin(angle) * radius;
       
+      const v1 = ((x / width) * 2 - 1 + (Math.random() - 0.5) * 0.08).toFixed(2);
+      const v2 = (-(y / height) * 2 + 1 + (Math.random() - 0.5) * 0.08).toFixed(2);
+      const v3 = (Math.cos(clusterIdx * 1.8 + i * 0.15) * 0.7 + (Math.random() - 0.5) * 0.08).toFixed(2);
+      const vecCoord = `v_${i + 1} = [${v1}, ${v2}, ${v3}]`;
+
       particles.push({
-        x, y, baseX: x, baseY: y, cluster: clusterIdx, glow: 0
+        id: i + 1,
+        x,
+        y,
+        baseX: x,
+        baseY: y,
+        cluster: clusterIdx,
+        glow: 0,
+        vecCoord
       });
     }
 
@@ -162,23 +176,30 @@ export default function NativeCanvasScene() {
       ctx.arc(lensX, lensY, LENS_RADIUS, 0, Math.PI * 2);
       ctx.clip(); // Ensure heavy optical refraction slices perfectly at the rim
 
-      // Progressive optical distortion: Normal at center, warped at edges
+      // Progressive optical distortion: Normal at center, warped and expanding at edges
       const getDistortedPos = (px: number, py: number, dist: number) => {
-          const normalized = Math.min(1, dist / LENS_RADIUS);
-          // Curve gives 1.0x (normal) at center, ramping up to 1.7x (warped) at the very edge
-          const distortion = 1.0 + Math.pow(normalized, 3) * 0.7; 
+          const normalized = Math.min(1.2, dist / LENS_RADIUS);
+          // Curve gives subtle magnification at center (1.1x), curving and expanding outward towards the edges (up to ~1.85x)
+          const distortion = 1.1 + Math.pow(normalized, 2.5) * 0.75; 
           return {
               x: lensX + (px - lensX) * distortion,
               y: lensY + (py - lensY) * distortion
           };
       };
 
-      // Pass 3: Vector Connections (Inside Lens)
-      ctx.beginPath();
-      ctx.strokeStyle = `rgba(148, 163, 184, 0.25)`; 
-      ctx.lineWidth = IS_MOBILE ? 0.3 : 0.5;
-      
+      // Pass 3: Vector Connections (Inside Lens with optical curve bending & Proximity Glow)
       const step = IS_MOBILE ? 3 : 2; 
+      const standardLines: Array<{ pos1: any, cpx: number, cpy: number, pos2: any }> = [];
+      const glowingLines: Array<{ 
+        pos1: any, 
+        cpx: number, 
+        cpy: number, 
+        pos2: any, 
+        prox: number, 
+        isCoupled: boolean,
+        pulse: number 
+      }> = [];
+
       for (let i = 0; i < inLensParticles.length; i += step) {
           const p = inLensParticles[i];
           const pos1 = getDistortedPos(p.x, p.y, (p as any).distToLens);
@@ -189,28 +210,107 @@ export default function NativeCanvasScene() {
               const d2y = p2.y - p.y;
               const dist2 = Math.sqrt(d2x * d2x + d2y * d2y);
               
-              if (dist2 < 40) {
+              if (dist2 < 44) {
                  const pos2 = getDistortedPos(p2.x, p2.y, (p2 as any).distToLens);
-                 ctx.moveTo(pos1.x, pos1.y);
-                 ctx.lineTo(pos2.x, pos2.y);
+
+                 // Compute distorted midpoint to curve the line radially outward like bending light
+                 const mx = (p.x + p2.x) * 0.5;
+                 const my = (p.y + p2.y) * 0.5;
+                 const mdx = mx - lensX;
+                 const mdy = my - lensY;
+                 const mdist = Math.sqrt(mdx * mdx + mdy * mdy);
+                 const mpos = getDistortedPos(mx, my, mdist);
+
+                 // Quadratic bezier control point forcing arc through distorted midpoint
+                 const cpx = 2 * mpos.x - 0.5 * (pos1.x + pos2.x);
+                 const cpy = 2 * mpos.y - 0.5 * (pos1.y + pos2.y);
+
+                 const isCoupled = (p.cluster % 2 !== p2.cluster % 2);
+                 const prox = Math.max(0, 1 - (mdist / (LENS_RADIUS * 0.45)));
+
+                 if (prox > 0.05) {
+                   const pulse = 0.65 + 0.35 * Math.sin(time * 5.5 + (p.id * 0.2 + p2.id * 0.3));
+                   glowingLines.push({ pos1, cpx, cpy, pos2, prox, isCoupled, pulse });
+                 } else {
+                   standardLines.push({ pos1, cpx, cpy, pos2 });
+                 }
               }
           }
       }
-      ctx.stroke(); 
+
+      // 1. Draw standard background lines
+      if (standardLines.length > 0) {
+        ctx.beginPath();
+        ctx.strokeStyle = `rgba(148, 163, 184, 0.25)`; 
+        ctx.lineWidth = IS_MOBILE ? 0.35 : 0.5;
+        for (let k = 0; k < standardLines.length; k++) {
+          const l = standardLines[k];
+          ctx.moveTo(l.pos1.x, l.pos1.y);
+          ctx.quadraticCurveTo(l.cpx, l.cpy, l.pos2.x, l.pos2.y);
+        }
+        ctx.stroke();
+      }
+
+      // 2. Draw proximity glowing & flashing coupled purple/blue lines
+      if (glowingLines.length > 0) {
+        for (let k = 0; k < glowingLines.length; k++) {
+          const l = glowingLines[k];
+          const brightness = l.prox * l.pulse;
+          
+          ctx.beginPath();
+          ctx.moveTo(l.pos1.x, l.pos1.y);
+          ctx.quadraticCurveTo(l.cpx, l.cpy, l.pos2.x, l.pos2.y);
+          
+          if (l.isCoupled) {
+            // Coupled Purple & Blue gradient line
+            const grad = ctx.createLinearGradient(l.pos1.x, l.pos1.y, l.pos2.x, l.pos2.y);
+            const alpha1 = Math.min(0.95, 0.35 + brightness * 0.6);
+            const alpha2 = Math.min(0.95, 0.35 + brightness * 0.6);
+            grad.addColorStop(0, `rgba(46, 91, 255, ${alpha1})`);   // Cobalt blue
+            grad.addColorStop(1, `rgba(121, 82, 255, ${alpha2})`);  // Violet purple
+            
+            // Soft halo bloom when directly centered over intersection
+            if (brightness > 0.25) {
+              ctx.save();
+              ctx.strokeStyle = `rgba(168, 85, 247, ${brightness * 0.35})`;
+              ctx.lineWidth = (IS_MOBILE ? 1.5 : 2.4) * brightness;
+              ctx.stroke();
+              ctx.restore();
+            }
+
+            ctx.strokeStyle = grad;
+            ctx.lineWidth = (IS_MOBILE ? 0.6 : 0.9) + brightness * 0.9;
+          } else {
+            ctx.strokeStyle = `rgba(148, 163, 184, ${0.25 + brightness * 0.45})`;
+            ctx.lineWidth = (IS_MOBILE ? 0.4 : 0.6) + brightness * 0.5;
+          }
+          ctx.stroke();
+        }
+      }
 
       // Pass 4: Render Inside Particles
       for (let i = 0; i < inLensParticles.length; i++) {
         const p = inLensParticles[i];
         const dist = (p as any).distToLens;
         const pos = getDistortedPos(p.x, p.y, dist);
+        const normalizedDist = Math.min(1, dist / LENS_RADIUS);
         
-        let edgeSoftness = Math.max(0, 1 - (dist / LENS_RADIUS));
-        let size = 1.8 + (edgeSoftness * 1.5);
+        let edgeSoftness = Math.max(0, 1 - normalizedDist);
+        // Optical expansion: nodes gently scale and expand as they approach the glass boundary
+        let size = 1.7 + (edgeSoftness * 1.1) + Math.pow(normalizedDist, 2.2) * 1.3;
         let alpha = 0.7 + (edgeSoftness * 0.3);
+
+        // Center proximity boost
+        if (dist < LENS_RADIUS * 0.4) {
+          const prox = (1 - dist / (LENS_RADIUS * 0.4));
+          const proxFlash = prox * (0.6 + 0.4 * Math.sin(time * 5.5 + p.id * 0.3));
+          alpha = Math.min(1.0, alpha + proxFlash * 0.3);
+          size += proxFlash * 0.6;
+        }
         
         // Chromatic Aberration at Lens Periphery
-        const isPeriphery = dist > LENS_RADIUS * 0.65;
-        const aberration = isPeriphery ? Math.pow((dist - LENS_RADIUS * 0.65) / (LENS_RADIUS * 0.35), 2) * (IS_MOBILE ? 6 : 10) : 0;
+        const isPeriphery = dist > LENS_RADIUS * 0.6;
+        const aberration = isPeriphery ? Math.pow((dist - LENS_RADIUS * 0.6) / (LENS_RADIUS * 0.4), 2) * (IS_MOBILE ? 6 : 10) : 0;
         
         if (aberration > 0 && dist > 0) {
           const dx = pos.x - lensX;
@@ -218,15 +318,15 @@ export default function NativeCanvasScene() {
           const pDist = Math.sqrt(dx*dx + dy*dy) || 1;
           
           // Red Shift
-          ctx.fillStyle = `rgba(255, 60, 100, ${alpha * 0.6})`;
+          ctx.fillStyle = `rgba(255, 60, 100, ${alpha * 0.65})`;
           ctx.beginPath();
-          ctx.arc(pos.x + (dx/pDist)*aberration, pos.y + (dy/pDist)*aberration, size * 0.8, 0, Math.PI*2);
+          ctx.arc(pos.x + (dx/pDist)*aberration, pos.y + (dy/pDist)*aberration, size * 0.85, 0, Math.PI*2);
           ctx.fill();
           
           // Cyan Shift
-          ctx.fillStyle = `rgba(0, 200, 255, ${alpha * 0.6})`;
+          ctx.fillStyle = `rgba(0, 200, 255, ${alpha * 0.65})`;
           ctx.beginPath();
-          ctx.arc(pos.x - (dx/pDist)*aberration, pos.y - (dy/pDist)*aberration, size * 0.8, 0, Math.PI*2);
+          ctx.arc(pos.x - (dx/pDist)*aberration, pos.y - (dy/pDist)*aberration, size * 0.85, 0, Math.PI*2);
           ctx.fill();
         }
 
@@ -237,8 +337,69 @@ export default function NativeCanvasScene() {
         ctx.fill();
         ctx.globalAlpha = 1.0;
       }
-      
 
+      // Pass 5: Coordinate Overlay (Targeting Center Node)
+      let targetParticle: Particle | null = null;
+      let minTargetDist = Infinity;
+
+      for (let i = 0; i < inLensParticles.length; i++) {
+        const p = inLensParticles[i];
+        const dist = (p as any).distToLens;
+        if (dist < minTargetDist) {
+          minTargetDist = dist;
+          targetParticle = p;
+        }
+      }
+
+      if (targetParticle && minTargetDist < LENS_RADIUS * 0.5) {
+        const dist = (targetParticle as any).distToLens;
+        const pos = getDistortedPos(targetParticle.x, targetParticle.y, dist);
+        const targetAlpha = Math.max(0, 1 - (minTargetDist / (LENS_RADIUS * 0.5)));
+
+        ctx.save();
+
+        // 1. Subtle target reticle around node
+        ctx.strokeStyle = `rgba(148, 163, 184, ${0.45 * targetAlpha})`;
+        ctx.lineWidth = 0.75;
+        ctx.beginPath();
+        ctx.arc(pos.x, pos.y, 6.5 + Math.sin(time * 3) * 0.7, 0, Math.PI * 2);
+        ctx.stroke();
+
+        // Crosshairs
+        const tick = 2.5;
+        ctx.beginPath();
+        ctx.moveTo(pos.x - 8, pos.y); ctx.lineTo(pos.x - 8 + tick, pos.y);
+        ctx.moveTo(pos.x + 8 - tick, pos.y); ctx.lineTo(pos.x + 8, pos.y);
+        ctx.moveTo(pos.x, pos.y - 8); ctx.lineTo(pos.x, pos.y - 8 + tick);
+        ctx.moveTo(pos.x, pos.y + 8 - tick); ctx.lineTo(pos.x, pos.y + 8);
+        ctx.stroke();
+
+        // 2. Angled Leader line to coordinate label
+        const leaderStartX = pos.x + 5;
+        const leaderStartY = pos.y - 5;
+        const cornerX = pos.x + 14;
+        const cornerY = pos.y - 12;
+        const leaderEndX = cornerX + 115;
+
+        ctx.beginPath();
+        ctx.moveTo(leaderStartX, leaderStartY);
+        ctx.lineTo(cornerX, cornerY);
+        ctx.lineTo(leaderEndX, cornerY);
+        ctx.strokeStyle = `rgba(121, 82, 255, ${0.4 * targetAlpha})`;
+        ctx.lineWidth = 0.8;
+        ctx.stroke();
+
+        // 3. Faint backdrop badge for legibility
+        ctx.fillStyle = `rgba(7, 9, 14, ${0.65 * targetAlpha})`;
+        ctx.fillRect(cornerX + 2, cornerY - 14, 110, 13);
+
+        // 4. Coordinate Text Label
+        ctx.font = '9.5px ui-monospace, SFMono-Regular, "JetBrains Mono", Menlo, monospace';
+        ctx.fillStyle = `rgba(226, 232, 240, ${0.9 * targetAlpha})`;
+        ctx.fillText(targetParticle.vecCoord, cornerX + 5, cornerY - 4);
+
+        ctx.restore();
+      }
       
       ctx.restore(); // END CLIP
 
